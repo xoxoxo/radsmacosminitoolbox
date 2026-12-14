@@ -313,12 +313,53 @@ static int printStatus(void) {
 @implementation AndroidDevice
 @end
 
+static NSArray<NSString *> *toolDirectories(void) {
+    return @[
+        @"/opt/homebrew/bin",
+        @"/usr/local/bin",
+        @"/usr/bin",
+        [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Android/sdk/platform-tools"],
+    ];
+}
+
 static NSString *toolPath(NSString *name) {
-    for (NSString *directory in @[@"/opt/homebrew/bin", @"/usr/local/bin", @"/usr/bin"]) {
+    for (NSString *directory in toolDirectories()) {
         NSString *path = [directory stringByAppendingPathComponent:name];
         if ([NSFileManager.defaultManager isExecutableFileAtPath:path]) return path;
     }
     return nil;
+}
+
+// Menu-bar apps launched from Finder get launchd's PATH, which does not include
+// Homebrew. scrcpy then cannot find adb, shows a Dock icon, and exits.
+static NSDictionary<NSString *, NSString *> *toolEnvironment(void) {
+    NSMutableDictionary<NSString *, NSString *> *env =
+        ([NSProcessInfo.processInfo.environment mutableCopy] ?: [NSMutableDictionary dictionary]);
+    NSString *adb = toolPath(@"adb");
+    if (adb) env[@"ADB"] = adb;
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    for (NSString *directory in toolDirectories()) {
+        if (![parts containsObject:directory]) [parts addObject:directory];
+    }
+    for (NSString *directory in [env[@"PATH"] componentsSeparatedByString:@":"]) {
+        if (directory.length && ![parts containsObject:directory]) [parts addObject:directory];
+    }
+    env[@"PATH"] = [parts componentsJoinedByString:@":"];
+    return env;
+}
+
+static NSString *scrcpyErrorText(NSString *log) {
+    NSMutableArray<NSString *> *errors = [NSMutableArray array];
+    for (NSString *line in [log componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
+        if ([line hasPrefix:@"ERROR:"]) {
+            NSString *detail = [[line substringFromIndex:6]
+                stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            if (detail.length) [errors addObject:detail];
+        }
+    }
+    if (errors.count) return [errors componentsJoinedByString:@"\n"];
+    NSString *trim = [log stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    return trim.length ? trim : @"scrcpy exited unexpectedly.";
 }
 
 static NSArray<AndroidDevice *> *androidDevices(void) {
@@ -387,6 +428,7 @@ static void setKeepAwake(BOOL on) {
 enum {
     kHotKeyRecordDisplay = 1,
     kHotKeyRecordRegion = 2,
+    kHotKeyScreenshotDisplay = 3,
 };
 
 @interface AppDelegate : NSObject <NSApplicationDelegate, NSMenuDelegate>
@@ -408,6 +450,7 @@ enum {
 - (void)refreshMachine;
 - (void)recordDisplay:(id)sender;
 - (void)recordRegion:(id)sender;
+- (void)screenshotDisplay:(id)sender;
 @end
 
 // Accessibility window coordinates start at the top-left of the primary display
@@ -1559,6 +1602,61 @@ static void displayReconfigured(CGDirectDisplayID display, CGDisplayChangeSummar
     (void)sender;
 }
 
+- (NSRunningApplication *)runningAppAtPath:(NSString *)path {
+    NSString *wanted = path.stringByResolvingSymlinksInPath.stringByStandardizingPath;
+    NSRunningApplication *fallback = nil;
+    for (NSRunningApplication *running in NSWorkspace.sharedWorkspace.runningApplications) {
+        NSString *bundle = running.bundleURL.path.stringByResolvingSymlinksInPath.stringByStandardizingPath;
+        if (!bundle.length || ![bundle isEqualToString:wanted]) continue;
+        if (running.activationPolicy == NSApplicationActivationPolicyRegular) return running;
+        if (!fallback) fallback = running;
+    }
+    return fallback;
+}
+
+- (void)raiseFrontWindow:(NSRunningApplication *)app {
+    AXUIElementRef application = AXUIElementCreateApplication(app.processIdentifier);
+    CFTypeRef windows = NULL;
+    AXError error = AXUIElementCopyAttributeValue(application, kAXWindowsAttribute, &windows);
+    CFRelease(application);
+    if (error != kAXErrorSuccess || !windows || CFGetTypeID(windows) != CFArrayGetTypeID()) {
+        if (windows) CFRelease(windows);
+        return;
+    }
+    AXUIElementRef chosen = NULL;
+    for (id object in (__bridge NSArray *)windows) {
+        AXUIElementRef window = (__bridge AXUIElementRef)object;
+        NSString *subrole = axCopyString(window, kAXSubroleAttribute);
+        if (subrole.length && ![subrole isEqualToString:@"AXStandardWindow"]) continue;
+        chosen = window;
+        if (axCopyBool(window, kAXMainAttribute)) break;
+    }
+    if (chosen) {
+        axUnminimize(chosen);
+        AXUIElementSetAttributeValue(chosen, kAXMainAttribute, kCFBooleanTrue);
+        AXUIElementPerformAction(chosen, kAXRaiseAction);
+    }
+    CFRelease(windows);
+}
+
+- (void)focusMemoryApp:(NSMenuItem *)item {
+    NSString *path = item.representedObject;
+    if (![path isKindOfClass:NSString.class] || !path.length) return;
+    NSRunningApplication *app = [self runningAppAtPath:path];
+    if (!app || app.processIdentifier == NSRunningApplication.currentApplication.processIdentifier) return;
+    if (app.hidden) [app unhide];
+    [self raiseFrontWindow:app];
+    if (@available(macOS 14.0, *)) {
+        [NSApp yieldActivationToApplication:app];
+        [app activateFromApplication:NSRunningApplication.currentApplication options:0];
+    } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+#pragma clang diagnostic pop
+    }
+}
+
 - (void)styleReading:(NSMenuItem *)item title:(NSString *)title strong:(BOOL)strong color:(NSColor *)color {
     item.title = title;
     NSFont *font = [NSFont monospacedSystemFontOfSize:13 weight:strong ? NSFontWeightSemibold : NSFontWeightRegular];
@@ -1589,6 +1687,30 @@ static NSDictionary *readingRow(NSString *title, BOOL strong, NSColor *color) {
     double rounded = round(gigabytes);
     if (fabs(gigabytes - rounded) < 0.05) return [NSString stringWithFormat:@"%.0f GB", rounded];
     return [NSString stringWithFormat:@"%.1f GB", gigabytes];
+}
+
+- (NSString *)appMemoryText:(uint64_t)bytes {
+    if (bytes >= 1073741824ULL) return [self memoryText:bytes];
+    return [NSString stringWithFormat:@"%.0f MB", (double)bytes / 1048576.0];
+}
+
+- (NSString *)rateText:(double)bytesPerSecond {
+    double value = MAX(bytesPerSecond, 0);
+    if (value >= 1e9) return [NSString stringWithFormat:@"%.1f GB/s", value / 1e9];
+    if (value >= 1e6) return [NSString stringWithFormat:@"%.1f MB/s", value / 1e6];
+    if (value >= 1e4) return [NSString stringWithFormat:@"%.0f KB/s", value / 1e3];
+    if (value >= 1e3) return [NSString stringWithFormat:@"%.1f KB/s", value / 1e3];
+    return [NSString stringWithFormat:@"%.0f B/s", value];
+}
+
+- (void)addNetwork:(NetworkReading *)network toRows:(NSMutableArray *)rows strong:(BOOL)strong nested:(BOOL)nested {
+    NSString *prefix = nested ? @"  " : @"";
+    [rows addObject:readingRow([NSString stringWithFormat:@"%@%@    %@", prefix, network.kind, network.name], strong, nil)];
+    if (isnan(network.bytesInPerSecond) || isnan(network.bytesOutPerSecond)) return;
+    NSString *ratePrefix = nested ? @"    " : @"  ";
+    NSString *rate = [NSString stringWithFormat:@"%@Down  %@    Up  %@", ratePrefix,
+                      [self rateText:network.bytesInPerSecond], [self rateText:network.bytesOutPerSecond]];
+    [rows addObject:readingRow(rate, NO, nil)];
 }
 
 - (NSString *)byteText:(double)bytes {
@@ -1646,6 +1768,11 @@ static NSDictionary *readingRow(NSString *title, BOOL strong, NSColor *color) {
     NSString *memory = [NSString stringWithFormat:@"Memory    %.0f%%    %@ of %@",
                         stats.memoryUsage, [self memoryText:stats.memoryUsed], [self memoryText:stats.memoryTotal]];
     [rows addObject:readingRow(memory, YES, nil)];
+    for (AppMemoryReading *app in stats.topApps) {
+        NSMutableDictionary *row = [readingRow([NSString stringWithFormat:@"  %@    %@", app.name, [self appMemoryText:app.bytes]], NO, nil) mutableCopy];
+        if (app.bundlePath.length) row[@"bundlePath"] = app.bundlePath;
+        [rows addObject:row];
+    }
     if (!isnan(stats.batteryTemperature) || !isnan(stats.batteryCharge) || !isnan(stats.batteryHealth)) {
         NSMutableString *battery = [NSMutableString stringWithString:@"Battery"];
         if (!isnan(stats.batteryCharge)) [battery appendFormat:@"    %.0f%%", stats.batteryCharge];
@@ -1657,6 +1784,15 @@ static NSDictionary *readingRow(NSString *title, BOOL strong, NSColor *color) {
     }
     for (DriveReading *drive in stats.drives) {
         [rows addObject:readingRow(drive.name, YES, nil)];
+        if (drive.external && drive.connection.length) {
+            [rows addObject:readingRow([@"  " stringByAppendingString:drive.connection], NO, nil)];
+        }
+        if (drive.unsafeShutdowns >= 0) {
+            // Power lost without an NVMe shutdown notice: a cable pull, or sleep
+            // cutting power. The drive stores this count itself.
+            NSColor *color = (drive.external && drive.unsafeShutdowns > 0) ? NSColor.systemOrangeColor : nil;
+            [rows addObject:readingRow([NSString stringWithFormat:@"  Unsafe unmounts  %lld", drive.unsafeShutdowns], NO, color)];
+        }
         NSMutableArray<NSString *> *summary = [NSMutableArray array];
         if (!isnan(drive.temperature)) [summary addObject:[NSString stringWithFormat:@"%.0f°", drive.temperature]];
         if (drive.freeFraction >= 0) [summary addObject:[NSString stringWithFormat:@"%.0f%% free", drive.freeFraction * 100.0]];
@@ -1681,12 +1817,11 @@ static NSDictionary *readingRow(NSString *title, BOOL strong, NSColor *color) {
     if (stats.networks.count == 0) {
         [rows addObject:readingRow(@"Network    Not connected", YES, nil)];
     } else if (stats.networks.count == 1) {
-        NetworkReading *network = stats.networks.firstObject;
-        [rows addObject:readingRow([NSString stringWithFormat:@"%@    %@", network.kind, network.name], YES, nil)];
+        [self addNetwork:stats.networks.firstObject toRows:rows strong:YES nested:NO];
     } else {
         [rows addObject:readingRow(@"Network", YES, nil)];
         for (NetworkReading *network in stats.networks) {
-            [rows addObject:readingRow([NSString stringWithFormat:@"  %@    %@", network.kind, network.name], NO, nil)];
+            [self addNetwork:network toRows:rows strong:NO nested:YES];
         }
     }
     return rows;
@@ -1709,6 +1844,16 @@ static NSDictionary *readingRow(NSString *title, BOOL strong, NSColor *color) {
             [menu addItem:item];
         }
         [self styleReading:item title:row[@"title"] strong:[row[@"strong"] boolValue] color:row[@"color"]];
+        NSString *bundlePath = row[@"bundlePath"];
+        if (bundlePath.length) {
+            item.action = @selector(focusMemoryApp:);
+            item.representedObject = bundlePath;
+            item.toolTip = @"Bring this app forward";
+        } else {
+            item.action = @selector(showReading:);
+            item.representedObject = nil;
+            item.toolTip = nil;
+        }
     }
 }
 
@@ -1766,10 +1911,18 @@ static NSDictionary *readingRow(NSString *title, BOOL strong, NSColor *color) {
         region.target = self;
         region.keyEquivalentModifierMask = NSEventModifierFlagShift | NSEventModifierFlagCommand;
     }
+    NSMenuItem *shot = [menu addItemWithTitle:@"Screenshot Display" action:@selector(screenshotDisplay:) keyEquivalent:@"0"];
+    shot.target = self;
+    shot.keyEquivalentModifierMask = NSEventModifierFlagShift | NSEventModifierFlagCommand;
     if (self.recorder.lastRecordingURL) {
         NSMenuItem *show = [menu addItemWithTitle:@"Show Last Recording" action:@selector(showLastRecording:) keyEquivalent:@""];
         show.target = self;
         show.enabled = [NSFileManager.defaultManager fileExistsAtPath:self.recorder.lastRecordingURL.path];
+    }
+    if (self.recorder.lastScreenshotURL) {
+        NSMenuItem *showShot = [menu addItemWithTitle:@"Show Last Screenshot" action:@selector(showLastScreenshot:) keyEquivalent:@""];
+        showShot.target = self;
+        showShot.enabled = [NSFileManager.defaultManager fileExistsAtPath:self.recorder.lastScreenshotURL.path];
     }
 
     [menu addItem:[NSMenuItem separatorItem]];
@@ -1786,6 +1939,7 @@ static NSDictionary *readingRow(NSString *title, BOOL strong, NSColor *color) {
     NSMenuItem *awake = [menu addItemWithTitle:@"Keep Mac Awake" action:@selector(toggleKeepAwake:) keyEquivalent:@""];
     awake.target = self;
     awake.state = [NSUserDefaults.standardUserDefaults boolForKey:kKeepAwakeKey] ? NSControlStateValueOn : NSControlStateValueOff;
+    [self addExternalUnmounts:menu];
 
     NSMenuItem *login = [menu addItemWithTitle:@"Open at Login" action:@selector(toggleLogin:) keyEquivalent:@""];
     login.target = self;
@@ -1796,6 +1950,21 @@ static NSDictionary *readingRow(NSString *title, BOOL strong, NSColor *color) {
     [menu addItem:[NSMenuItem separatorItem]];
     NSMenuItem *quit = [menu addItemWithTitle:[@"Quit " stringByAppendingString:kAppName] action:@selector(terminate:) keyEquivalent:@"q"];
     quit.target = NSApp;
+}
+
+- (void)addExternalUnmounts:(NSMenu *)menu {
+    MachineStats *stats = self.machine ?: [MachineStats snapshotRefreshingDrives:YES];
+    for (DriveReading *drive in stats.drives) {
+        if (!drive.external || (!drive.connection.length && drive.unsafeShutdowns < 0)) continue;
+        NSMutableString *title = [NSMutableString stringWithString:drive.name];
+        if (drive.connection.length) [title appendFormat:@"    %@", drive.connection];
+        if (drive.unsafeShutdowns >= 0) [title appendFormat:@"    %lld unsafe unmounts", drive.unsafeShutdowns];
+        NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title action:@selector(showReading:) keyEquivalent:@""];
+        item.target = self;
+        NSColor *color = drive.unsafeShutdowns > 0 ? NSColor.systemOrangeColor : nil;
+        [self styleReading:item title:title strong:YES color:color];
+        [menu addItem:item];
+    }
 }
 
 - (void)menuDidClose:(NSMenu *)menu {
@@ -1906,6 +2075,7 @@ static OSStatus recordingHotKeyHandler(EventHandlerCallRef nextHandler, EventRef
     dispatch_async(dispatch_get_main_queue(), ^{
         if (identity.id == kHotKeyRecordDisplay) [delegate recordDisplay:nil];
         else if (identity.id == kHotKeyRecordRegion) [delegate recordRegion:nil];
+        else if (identity.id == kHotKeyScreenshotDisplay) [delegate screenshotDisplay:nil];
     });
     return noErr;
 }
@@ -1918,10 +2088,13 @@ static OSStatus recordingHotKeyHandler(EventHandlerCallRef nextHandler, EventRef
     }
     static EventHotKeyRef displayKey;
     static EventHotKeyRef regionKey;
+    static EventHotKeyRef screenshotKey;
     EventHotKeyID displayID = { 'RMT ', kHotKeyRecordDisplay };
     EventHotKeyID regionID = { 'RMT ', kHotKeyRecordRegion };
+    EventHotKeyID screenshotID = { 'RMT ', kHotKeyScreenshotDisplay };
     RegisterEventHotKey(kVK_ANSI_1, shiftKey | cmdKey, displayID, GetApplicationEventTarget(), 0, &displayKey);
     RegisterEventHotKey(kVK_ANSI_2, shiftKey | cmdKey, regionID, GetApplicationEventTarget(), 0, &regionKey);
+    RegisterEventHotKey(kVK_ANSI_0, shiftKey | cmdKey, screenshotID, GetApplicationEventTarget(), 0, &screenshotKey);
 }
 
 - (void)recordingStateChanged {
@@ -1946,9 +2119,21 @@ static OSStatus recordingHotKeyHandler(EventHandlerCallRef nextHandler, EventRef
     [self.recorder stop];
 }
 
+- (void)screenshotDisplay:(id)sender {
+    (void)sender;
+    [self.recorder captureDisplay];
+}
+
 - (void)showLastRecording:(id)sender {
     (void)sender;
     NSURL *url = self.recorder.lastRecordingURL;
+    if (!url || ![NSFileManager.defaultManager fileExistsAtPath:url.path]) return;
+    [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[url]];
+}
+
+- (void)showLastScreenshot:(id)sender {
+    (void)sender;
+    NSURL *url = self.recorder.lastScreenshotURL;
     if (!url || ![NSFileManager.defaultManager fileExistsAtPath:url.path]) return;
     [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[url]];
 }
@@ -2018,19 +2203,56 @@ static OSStatus recordingHotKeyHandler(EventHandlerCallRef nextHandler, EventRef
     if (!device) return;
     NSTask *existing = self.mirrorTasks[device.serial];
     if (existing.running) {
-        [existing terminate];
         [self.mirrorTasks removeObjectForKey:device.serial];
+        [existing terminate];
         return;
     }
 
+    NSString *scrcpy = toolPath(@"scrcpy");
+    if (!scrcpy) {
+        presentAlert(@"Could not start Android mirroring", @"scrcpy could not be opened.");
+        return;
+    }
+
+    NSPipe *output = [NSPipe pipe];
+    NSMutableString *log = [NSMutableString string];
+    output.fileHandleForReading.readabilityHandler = ^(NSFileHandle *handle) {
+        NSData *chunk = handle.availableData;
+        if (!chunk.length) return;
+        NSString *text = [[NSString alloc] initWithData:chunk encoding:NSUTF8StringEncoding];
+        if (!text.length) return;
+        @synchronized (log) {
+            [log appendString:text];
+        }
+    };
+
     NSTask *task = [NSTask new];
-    task.executableURL = [NSURL fileURLWithPath:toolPath(@"scrcpy")];
+    task.executableURL = [NSURL fileURLWithPath:scrcpy];
     task.arguments = @[@"--serial", device.serial, @"--window-title", device.name];
+    task.environment = toolEnvironment();
+    task.standardOutput = output;
+    task.standardError = output;
+    NSString *serial = device.serial;
+    NSString *name = device.name;
+    task.terminationHandler = ^(NSTask *finished) {
+        output.fileHandleForReading.readabilityHandler = nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.mirrorTasks[serial] != finished) return;
+            [self.mirrorTasks removeObjectForKey:serial];
+            if (finished.terminationStatus == 0) return;
+            NSString *text;
+            @synchronized (log) {
+                text = scrcpyErrorText(log);
+            }
+            presentAlert([NSString stringWithFormat:@"Could not mirror %@", name], text);
+        });
+    };
     NSError *error = nil;
     if ([task launchAndReturnError:&error]) {
-        self.mirrorTasks[device.serial] = task;
+        self.mirrorTasks[serial] = task;
         [self bringMirrorToFront:task attemptsRemaining:5];
     } else {
+        output.fileHandleForReading.readabilityHandler = nil;
         presentAlert(@"Could not start Android mirroring", error.localizedDescription ?: @"scrcpy could not be opened.");
     }
 }
@@ -2053,10 +2275,11 @@ static OSStatus recordingHotKeyHandler(EventHandlerCallRef nextHandler, EventRef
 
 - (void)stopAllMirrors:(id)sender {
     (void)sender;
-    for (NSTask *task in self.mirrorTasks.allValues) {
+    NSArray<NSTask *> *tasks = self.mirrorTasks.allValues.copy;
+    [self.mirrorTasks removeAllObjects];
+    for (NSTask *task in tasks) {
         if (task.running) [task terminate];
     }
-    [self.mirrorTasks removeAllObjects];
 }
 
 - (void)applicationWillTerminate:(NSNotification *)notification {

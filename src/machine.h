@@ -17,6 +17,14 @@ NS_ASSUME_NONNULL_BEGIN
 @property(copy) NSString *kind;
 @property(copy) NSString *name;
 @property BOOL primary;
+@property double bytesInPerSecond;
+@property double bytesOutPerSecond;
+@end
+
+@interface AppMemoryReading : NSObject
+@property(copy) NSString *name;
+@property(copy) NSString *bundlePath;
+@property uint64_t bytes;
 @end
 
 @interface DriveReading : NSObject
@@ -27,7 +35,9 @@ NS_ASSUME_NONNULL_BEGIN
 @property BOOL hasBytesWritten;
 @property double health;
 @property long long powerCycles;
+@property long long unsafeShutdowns;
 @property int criticalWarning;
+@property(copy) NSString *connection;
 @property BOOL external;
 @property BOOL startupDisk;
 @end
@@ -45,6 +55,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property double batteryHealth;
 @property(copy) NSArray<FanReading *> *fans;
 @property(copy) NSArray<NetworkReading *> *networks;
+@property(copy) NSArray<AppMemoryReading *> *topApps;
 @property(copy) NSArray<DriveReading *> *drives;
 @end
 

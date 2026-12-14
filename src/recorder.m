@@ -4,6 +4,7 @@
 #import <CoreMedia/CoreMedia.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
+#import <dlfcn.h>
 
 static NSString *const kAppName = @"Rads macOS Mini Toolbox";
 
@@ -50,22 +51,30 @@ static CGRect displayRectFromCocoa(NSRect cocoa, NSScreen *screen) {
                       NSHeight(clipped));
 }
 
-static NSURL *recordingURL(void) {
+static NSURL *desktopURLWithName(NSString *prefix, NSString *ext) {
     NSURL *desktop = [NSFileManager.defaultManager URLsForDirectory:NSDesktopDirectory
                                                           inDomains:NSUserDomainMask].firstObject;
     NSDateFormatter *formatter = [NSDateFormatter new];
     formatter.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
     formatter.dateFormat = @"yyyy-MM-dd 'at' HH.mm.ss";
     NSString *stamp = [formatter stringFromDate:[NSDate date]];
-    NSString *name = [NSString stringWithFormat:@"Screen Recording %@.mov", stamp];
+    NSString *name = [NSString stringWithFormat:@"%@ %@.%@", prefix, stamp, ext];
     NSURL *url = [desktop URLByAppendingPathComponent:name];
     NSInteger extra = 2;
     while ([NSFileManager.defaultManager fileExistsAtPath:url.path]) {
-        name = [NSString stringWithFormat:@"Screen Recording %@ %ld.mov", stamp, (long)extra];
+        name = [NSString stringWithFormat:@"%@ %@ %ld.%@", prefix, stamp, (long)extra, ext];
         url = [desktop URLByAppendingPathComponent:name];
         extra++;
     }
     return url;
+}
+
+static NSURL *recordingURL(void) {
+    return desktopURLWithName(@"Screen Recording", @"mov");
+}
+
+static NSURL *screenshotURL(void) {
+    return desktopURLWithName(@"Screenshot", @"png");
 }
 
 static void promptScreenRecording(void) {
@@ -233,6 +242,9 @@ NSImage *recordingStatusImage(void) {
     NSMutableArray<NSWindow *> *_pickerWindows;
     id _keyMonitor;
     NSWindow *_frameWindow;
+    BOOL _capturing;
+    CFTimeInterval _lastScreenshot;
+    NSSound *_screenshotSound;
 }
 
 - (instancetype)init {
@@ -278,6 +290,156 @@ NSImage *recordingStatusImage(void) {
         return;
     }
     [self beginPicker];
+}
+
+- (void)captureDisplay {
+    CFTimeInterval now = CFAbsoluteTimeGetCurrent();
+    if (_capturing || now - _lastScreenshot < 0.2) return;
+    _lastScreenshot = now;
+    [self cancelPicker];
+    NSScreen *screen = screenUnderPoint(NSEvent.mouseLocation) ?: NSScreen.mainScreen;
+    if (!CGPreflightScreenCaptureAccess()) {
+        CGRequestScreenCaptureAccess();
+        promptScreenRecording();
+        return;
+    }
+    if (@available(macOS 14.0, *)) {
+        _capturing = YES;
+        __weak ScreenRecorder *weakSelf = self;
+        [SCShareableContent getShareableContentExcludingDesktopWindows:NO
+                                                   onScreenWindowsOnly:YES
+                                                     completionHandler:^(SCShareableContent *content, NSError *error) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [weakSelf captureWithContent:content error:error screen:screen];
+            });
+        }];
+        return;
+    }
+    typedef CGImageRef (*CreateImageFn)(CGDirectDisplayID);
+    CreateImageFn createImage = (CreateImageFn)dlsym(RTLD_DEFAULT, "CGDisplayCreateImage");
+    if (!createImage) {
+        presentAlert(@"Could not take screenshot", @"This Mac cannot capture the display.");
+        return;
+    }
+    CGImageRef image = createImage(screenID(screen));
+    if (!image) {
+        promptScreenRecording();
+        return;
+    }
+    [self saveScreenshot:image screen:screen];
+    CGImageRelease(image);
+}
+
+- (void)captureWithContent:(SCShareableContent *)content error:(NSError *)error screen:(NSScreen *)screen {
+    if (@available(macOS 14.0, *)) {
+        if (!content || error) {
+            _capturing = NO;
+            promptScreenRecording();
+            return;
+        }
+        CGDirectDisplayID displayID = screenID(screen);
+        SCDisplay *display = nil;
+        for (SCDisplay *candidate in content.displays) {
+            if (candidate.displayID == displayID) {
+                display = candidate;
+                break;
+            }
+        }
+        if (!display) display = content.displays.firstObject;
+        if (!display) {
+            _capturing = NO;
+            presentAlert(@"Could not take screenshot", @"No display is available to capture.");
+            return;
+        }
+
+        SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:display
+                                                     excludingApplications:@[]
+                                                          exceptingWindows:@[]];
+        CGFloat scale = screen.backingScaleFactor;
+        SCStreamConfiguration *config = [SCStreamConfiguration new];
+        config.width = (size_t)lround(display.width * scale);
+        config.height = (size_t)lround(display.height * scale);
+        config.showsCursor = NO;
+        config.pixelFormat = kCVPixelFormatType_32BGRA;
+
+        __weak ScreenRecorder *weakSelf = self;
+        [SCScreenshotManager captureImageWithFilter:filter
+                                      configuration:config
+                                  completionHandler:^(CGImageRef image, NSError *captureError) {
+            CGImageRef kept = image ? CGImageRetain(image) : NULL;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                ScreenRecorder *strongSelf = weakSelf;
+                if (!strongSelf) {
+                    if (kept) CGImageRelease(kept);
+                    return;
+                }
+                strongSelf->_capturing = NO;
+                if (!kept || captureError) {
+                    if (kept) CGImageRelease(kept);
+                    NSString *detail = captureError.localizedDescription ?: @"The display could not be captured.";
+                    if (captureError.code == -3801 || [detail.lowercaseString containsString:@"not authorized"]) {
+                        promptScreenRecording();
+                        return;
+                    }
+                    presentAlert(@"Could not take screenshot", detail);
+                    return;
+                }
+                [strongSelf saveScreenshot:kept screen:screen];
+                CGImageRelease(kept);
+            });
+        }];
+        return;
+    }
+    _capturing = NO;
+}
+
+- (void)saveScreenshot:(CGImageRef)image screen:(NSScreen *)screen {
+    NSURL *url = screenshotURL();
+    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:image];
+    NSData *data = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+    NSError *writeError = nil;
+    if (!data || ![data writeToURL:url options:NSDataWritingAtomic error:&writeError]) {
+        presentAlert(@"Could not save screenshot", writeError.localizedDescription ?: @"The image could not be written.");
+        return;
+    }
+    self.lastScreenshotURL = url;
+    [self flashScreen:screen];
+    [self playScreenshotSound];
+    [self changed];
+}
+
+- (void)flashScreen:(NSScreen *)screen {
+    NSWindow *flash = [[NSWindow alloc] initWithContentRect:screen.frame
+                                                  styleMask:NSWindowStyleMaskBorderless
+                                                    backing:NSBackingStoreBuffered
+                                                      defer:NO];
+    flash.level = NSScreenSaverWindowLevel + 1;
+    flash.opaque = YES;
+    flash.backgroundColor = NSColor.whiteColor;
+    flash.ignoresMouseEvents = YES;
+    flash.hasShadow = NO;
+    flash.releasedWhenClosed = NO;
+    flash.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
+        NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorStationary;
+    flash.alphaValue = 0.65;
+    [flash setFrame:screen.frame display:YES];
+    [flash orderFront:nil];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+            ctx.duration = 0.18;
+            flash.animator.alphaValue = 0;
+        } completionHandler:^{
+            [flash orderOut:nil];
+        }];
+    });
+}
+
+- (void)playScreenshotSound {
+    static NSString *const path =
+        @"/System/Library/Components/CoreAudio.component/Contents/SharedSupport/SystemSounds/system/Screen Capture.aif";
+    if (![NSFileManager.defaultManager fileExistsAtPath:path]) return;
+    _screenshotSound = [[NSSound alloc] initWithContentsOfFile:path byReference:YES];
+    [_screenshotSound play];
 }
 
 - (void)stop {

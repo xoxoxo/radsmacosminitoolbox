@@ -6,9 +6,15 @@
 #import <CoreLocation/CoreLocation.h>
 #import <CoreWLAN/CoreWLAN.h>
 #import <SystemConfiguration/SystemConfiguration.h>
+#import <math.h>
+#import <ifaddrs.h>
+#import <libproc.h>
 #import <mach/mach.h>
 #import <mach/processor_info.h>
+#import <net/if.h>
+#import <net/if_dl.h>
 #import <sys/mount.h>
+#import <sys/resource.h>
 #import <sys/sysctl.h>
 
 @implementation CoreReading
@@ -22,7 +28,22 @@
 @implementation FanReading
 @end
 
+@interface NetworkReading ()
+@property(copy) NSString *bsd;
+@end
+
 @implementation NetworkReading
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _bytesInPerSecond = NAN;
+        _bytesOutPerSecond = NAN;
+    }
+    return self;
+}
+@end
+
+@implementation AppMemoryReading
 @end
 
 @implementation DriveReading
@@ -33,6 +54,7 @@
         _freeFraction = -1;
         _health = NAN;
         _powerCycles = -1;
+        _unsafeShutdowns = -1;
         _criticalWarning = -1;
     }
     return self;
@@ -50,6 +72,7 @@
         _cores = @[];
         _fans = @[];
         _networks = @[];
+        _topApps = @[];
         _drives = @[];
     }
     return self;
@@ -414,6 +437,31 @@ static BOOL boolProperty(io_registry_entry_t entry, CFStringRef key) {
     return result;
 }
 
+static BOOL mediaIsExternal(io_service_t media) {
+    if (boolProperty(media, CFSTR("Removable"))) return YES;
+    io_service_t current = media;
+    IOObjectRetain(current);
+    BOOL external = NO;
+    for (int depth = 0; current && depth < 8 && !external; depth++) {
+        CFTypeRef protocol = IORegistryEntryCreateCFProperty(
+            current, CFSTR("Protocol Characteristics"), kCFAllocatorDefault, 0);
+        if (protocol && CFGetTypeID(protocol) == CFDictionaryGetTypeID()) {
+            CFTypeRef location = CFDictionaryGetValue(protocol, CFSTR("Physical Interconnect Location"));
+            if (location && CFGetTypeID(location) == CFStringGetTypeID() &&
+                CFStringCompare(location, CFSTR("External"), 0) == kCFCompareEqualTo) {
+                external = YES;
+            }
+        }
+        if (protocol) CFRelease(protocol);
+        io_service_t parent = 0;
+        kern_return_t result = IORegistryEntryGetParentEntry(current, kIOServicePlane, &parent);
+        IOObjectRelease(current);
+        current = result == KERN_SUCCESS ? parent : 0;
+    }
+    if (current) IOObjectRelease(current);
+    return external;
+}
+
 static BOOL parentIsBlockStorage(io_service_t media) {
     io_service_t parent = 0;
     if (IORegistryEntryGetParentEntry(media, kIOServicePlane, &parent) != KERN_SUCCESS) return NO;
@@ -495,6 +543,7 @@ static void readSMART(io_service_t media, DriveReading *drive) {
             drive.hasBytesWritten = YES;
             drive.health = data.PERCENTAGE_USED >= 100 ? 0 : 100 - data.PERCENTAGE_USED;
             drive.powerCycles = (long long)data.POWER_CYCLES[0];
+            drive.unsafeShutdowns = (long long)data.UNSAFE_SHUTDOWNS[0];
             drive.criticalWarning = data.CRITICAL_WARNING;
         }
         NVMeIdentifyControllerStruct identity;
@@ -515,6 +564,114 @@ static BOOL userVisibleMount(const char *path) {
 static BOOL wantedFilesystem(const char *type) {
     return strcmp(type, "apfs") == 0 || strcmp(type, "hfs") == 0 || strcmp(type, "msdos") == 0 ||
         strcmp(type, "exfat") == 0 || strcmp(type, "ntfs") == 0 || strcmp(type, "ufs") == 0;
+}
+
+static NSString *bitsPerSecondText(double bits) {
+    if (bits >= 1e9) {
+        double gigabits = bits / 1e9;
+        double rounded = round(gigabits);
+        if (fabs(gigabits - rounded) < 0.05) return [NSString stringWithFormat:@"%.0f Gb/s", rounded];
+        return [NSString stringWithFormat:@"%.1f Gb/s", gigabits];
+    }
+    double megabits = bits / 1e6;
+    double rounded = round(megabits);
+    if (fabs(megabits - rounded) < 0.05) return [NSString stringWithFormat:@"%.0f Mb/s", rounded];
+    return [NSString stringWithFormat:@"%.1f Mb/s", megabits];
+}
+
+static NSString *usbLinkText(io_service_t device) {
+    CFTypeRef speed = IORegistryEntryCreateCFProperty(device, CFSTR("UsbLinkSpeed"), kCFAllocatorDefault, 0);
+    int64_t bits = 0;
+    BOOL ok = speed && CFGetTypeID(speed) == CFNumberGetTypeID() &&
+        CFNumberGetValue(speed, kCFNumberSInt64Type, &bits) && bits > 0;
+    if (speed) CFRelease(speed);
+    if (!ok) return nil;
+    return [NSString stringWithFormat:@"USB  %@", bitsPerSecondText((double)bits)];
+}
+
+// Link Bandwidth is tenths of a Gb/s, so 400 is the 40 Gb/s system_profiler shows.
+static NSString *thunderboltLinkText(uint64_t entryID) {
+    io_registry_entry_t entry = IOServiceGetMatchingService(kIOMainPortDefault, IORegistryEntryIDMatching(entryID));
+    if (!entry) return nil;
+    BOOL usb4 = NO;
+    BOOL passedSwitch = NO;
+    NSString *text = nil;
+    io_registry_entry_t current = entry;
+    for (int depth = 0; current && depth < 8 && !text; depth++) {
+        io_name_t className;
+        IOObjectGetClass(current, className);
+        if (strstr(className, "IOThunderboltSwitch")) {
+            passedSwitch = YES;
+            if (strstr(className, "USB4")) usb4 = YES;
+        } else if (passedSwitch && strcmp(className, "IOThunderboltPort") == 0) {
+            CFTypeRef bandwidth = IORegistryEntryCreateCFProperty(current, CFSTR("Link Bandwidth"), kCFAllocatorDefault, 0);
+            int value = 0;
+            if (bandwidth && CFGetTypeID(bandwidth) == CFNumberGetTypeID()) {
+                CFNumberGetValue(bandwidth, kCFNumberIntType, &value);
+            }
+            if (bandwidth) CFRelease(bandwidth);
+            if (value > 0) {
+                text = [NSString stringWithFormat:@"%@  %@", usb4 ? @"USB4" : @"Thunderbolt", bitsPerSecondText(value * 1e8)];
+            }
+        }
+        io_registry_entry_t parent = 0;
+        kern_return_t result = IORegistryEntryGetParentEntry(current, kIOServicePlane, &parent);
+        if (current != entry) IOObjectRelease(current);
+        current = result == KERN_SUCCESS ? parent : 0;
+    }
+    if (current && current != entry) IOObjectRelease(current);
+    IOObjectRelease(entry);
+    return text;
+}
+
+static NSString *pcieLinkText(io_service_t device) {
+    CFTypeRef statusRef = IORegistryEntryCreateCFProperty(device, CFSTR("IOPCIExpressLinkStatus"), kCFAllocatorDefault, 0);
+    int status = 0;
+    BOOL ok = statusRef && CFGetTypeID(statusRef) == CFNumberGetTypeID() &&
+        CFNumberGetValue(statusRef, kCFNumberIntType, &status);
+    if (statusRef) CFRelease(statusRef);
+    if (!ok) return nil;
+    int speed = status & 0xF;
+    int width = (status >> 4) & 0x3F;
+    double gigatransfers[] = {0, 2.5, 5, 8, 16, 32, 64};
+    if (speed < 1 || speed > 6 || width < 1) return nil;
+    double rate = gigatransfers[speed];
+    double rounded = round(rate);
+    NSString *rateText = fabs(rate - rounded) < 0.05
+        ? [NSString stringWithFormat:@"%.0f GT/s", rounded]
+        : [NSString stringWithFormat:@"%.1f GT/s", rate];
+    return [NSString stringWithFormat:@"PCIe  %@ x%d", rateText, width];
+}
+
+static NSString *connectionSpeed(io_service_t media) {
+    io_service_t current = media;
+    IOObjectRetain(current);
+    NSString *usb = nil;
+    NSString *tunnel = nil;
+    NSString *pcie = nil;
+    for (int depth = 0; current && depth < 20 && !usb; depth++) {
+        io_name_t className;
+        IOObjectGetClass(current, className);
+        if (strcmp(className, "IOUSBHostDevice") == 0) usb = usbLinkText(current);
+        if (!tunnel) {
+            CFTypeRef identifier = IORegistryEntryCreateCFProperty(current, CFSTR("Thunderbolt Entry ID"), kCFAllocatorDefault, 0);
+            int64_t entryID = 0;
+            if (identifier && CFGetTypeID(identifier) == CFNumberGetTypeID() &&
+                CFNumberGetValue(identifier, kCFNumberSInt64Type, &entryID) && entryID > 0) {
+                tunnel = thunderboltLinkText((uint64_t)entryID);
+            }
+            if (identifier) CFRelease(identifier);
+        }
+        if (!pcie && strcmp(className, "IOPCIDevice") == 0) pcie = pcieLinkText(current);
+        io_service_t parent = 0;
+        kern_return_t result = IORegistryEntryGetParentEntry(current, kIOServicePlane, &parent);
+        IOObjectRelease(current);
+        current = result == KERN_SUCCESS ? parent : 0;
+    }
+    if (current) IOObjectRelease(current);
+    if (usb.length) return usb;
+    if (tunnel.length) return tunnel;
+    return pcie;
 }
 
 static NSArray<DriveReading *> *readDrives(void) {
@@ -539,7 +696,7 @@ static NSArray<DriveReading *> *readDrives(void) {
         [disks addObject:@{
             @"id": @(entryID),
             @"bsd": bsd,
-            @"removable": @(boolProperty(media, CFSTR("Removable"))),
+            @"external": @(mediaIsExternal(media)),
             @"media": @(media),
         }];
     }
@@ -605,6 +762,8 @@ static NSArray<DriveReading *> *readDrives(void) {
         DriveReading *drive = [DriveReading new];
         io_service_t media = [disk[@"media"] unsignedIntValue];
         readSMART(media, drive);
+        drive.external = [disk[@"external"] boolValue];
+        if (drive.external) drive.connection = connectionSpeed(media);
         IOObjectRelease(media);
         NSDictionary *best = nil;
         for (NSDictionary *mount in mounts[disk[@"id"]]) {
@@ -624,8 +783,7 @@ static NSArray<DriveReading *> *readDrives(void) {
         }
         if (!drive.name.length) drive.name = disk[@"bsd"];
         BOOL hasDetail = !isnan(drive.temperature) || drive.freeFraction >= 0 || drive.hasBytesWritten ||
-            !isnan(drive.health) || drive.powerCycles >= 0;
-        drive.external = [disk[@"removable"] boolValue];
+            !isnan(drive.health) || drive.powerCycles >= 0 || drive.unsafeShutdowns >= 0 || drive.connection.length;
         if (hasDetail) [drives addObject:drive];
     }
     [drives sortUsingComparator:^NSComparisonResult(DriveReading *a, DriveReading *b) {
@@ -697,6 +855,45 @@ static BOOL interfaceLinkActive(SCDynamicStoreRef store, NSString *bsd) {
     return active;
 }
 
+static NSDictionary<NSString *, NSArray<NSNumber *> *> *interfaceByteCounts(void) {
+    struct ifaddrs *addrs = NULL;
+    if (getifaddrs(&addrs) != 0) return @{};
+    NSMutableDictionary<NSString *, NSArray<NSNumber *> *> *counts = [NSMutableDictionary dictionary];
+    for (struct ifaddrs *ifa = addrs; ifa; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_name || !ifa->ifa_addr || !ifa->ifa_data) continue;
+        if (ifa->ifa_addr->sa_family != AF_LINK) continue;
+        NSString *name = [NSString stringWithUTF8String:ifa->ifa_name];
+        if (!name.length || counts[name]) continue;
+        struct if_data *data = ifa->ifa_data;
+        counts[name] = @[@(data->ifi_ibytes), @(data->ifi_obytes)];
+    }
+    freeifaddrs(addrs);
+    return counts;
+}
+
+static void fillNetworkRates(NSArray<NetworkReading *> *readings) {
+    static NSDictionary<NSString *, NSArray<NSNumber *> *> *previous;
+    static CFTimeInterval sampledAt = 0;
+    NSDictionary<NSString *, NSArray<NSNumber *> *> *counts = interfaceByteCounts();
+    CFTimeInterval now = CFAbsoluteTimeGetCurrent();
+    CFTimeInterval elapsed = now - sampledAt;
+    if (previous && elapsed >= 0.25 && elapsed <= 5.0) {
+        for (NetworkReading *reading in readings) {
+            NSArray<NSNumber *> *before = previous[reading.bsd];
+            NSArray<NSNumber *> *after = counts[reading.bsd];
+            if (before.count < 2 || after.count < 2) continue;
+            // These counters are 32-bit and wrap. Unsigned subtraction still
+            // gives the bytes moved during this interval.
+            uint32_t inDelta = (uint32_t)after[0].unsignedLongLongValue - (uint32_t)before[0].unsignedLongLongValue;
+            uint32_t outDelta = (uint32_t)after[1].unsignedLongLongValue - (uint32_t)before[1].unsignedLongLongValue;
+            reading.bytesInPerSecond = (double)inDelta / elapsed;
+            reading.bytesOutPerSecond = (double)outDelta / elapsed;
+        }
+    }
+    previous = counts;
+    sampledAt = now;
+}
+
 static NSArray<NetworkReading *> *readNetworks(void) {
     NSMutableArray<NetworkReading *> *found = [NSMutableArray array];
     SCDynamicStoreRef store = SCDynamicStoreCreate(kCFAllocatorDefault, CFSTR("RMT"), NULL, NULL);
@@ -740,6 +937,7 @@ static NSArray<NetworkReading *> *readNetworks(void) {
                 NSString *serviceName = (__bridge NSString *)SCNetworkServiceGetName(service);
                 reading.name = serviceName.length ? serviceName : @"Ethernet";
             }
+            reading.bsd = bsd;
             reading.primary = primary && [bsd isEqualToString:primary];
             [found addObject:reading];
         }
@@ -760,7 +958,80 @@ static NSArray<NetworkReading *> *readNetworks(void) {
         if (a.primary != b.primary) return a.primary ? NSOrderedAscending : NSOrderedDescending;
         return [a.kind compare:b.kind];
     }];
+    fillNetworkRates(found);
     return found;
+}
+
+static NSString *appBundlePath(NSString *path) {
+    NSRange marker = [path rangeOfString:@".app/"];
+    if (marker.location == NSNotFound) return nil;
+    return [path substringToIndex:marker.location + 4];
+}
+
+static NSString *appDisplayName(NSString *appPath) {
+    static NSMutableDictionary<NSString *, NSString *> *names;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ names = [NSMutableDictionary dictionary]; });
+    NSString *cached = names[appPath];
+    if (cached) return cached;
+    NSBundle *bundle = [NSBundle bundleWithPath:appPath];
+    NSString *name = bundle.localizedInfoDictionary[@"CFBundleDisplayName"];
+    if (!name.length) name = bundle.infoDictionary[@"CFBundleDisplayName"];
+    if (!name.length) name = bundle.localizedInfoDictionary[@"CFBundleName"];
+    if (!name.length) name = bundle.infoDictionary[@"CFBundleName"];
+    if (!name.length) name = appPath.lastPathComponent.stringByDeletingPathExtension;
+    names[appPath] = name;
+    return name;
+}
+
+static NSArray<AppMemoryReading *> *readTopApps(void) {
+    int reported = proc_listallpids(NULL, 0);
+    if (reported <= 0) return @[];
+    // The probe reports either a pid count or a byte count. Allocating for a
+    // pid count is large enough for both, so the list is not cut short.
+    int bufsize = reported < 100000 ? reported * (int)sizeof(pid_t) : reported;
+    pid_t *pids = malloc((size_t)bufsize);
+    if (!pids) return @[];
+    int bytes = proc_listallpids(pids, bufsize);
+    if (bytes > bufsize) {
+        free(pids);
+        bufsize = bytes;
+        pids = malloc((size_t)bufsize);
+        if (!pids) return @[];
+        bytes = proc_listallpids(pids, bufsize);
+    }
+    if (bytes > bufsize) bytes = bufsize;
+    int count = bytes > 0 ? bytes / (int)sizeof(pid_t) : 0;
+    NSMutableDictionary<NSString *, NSNumber *> *totals = [NSMutableDictionary dictionary];
+    for (int i = 0; i < count; i++) {
+        pid_t pid = pids[i];
+        if (pid <= 0) continue;
+        struct rusage_info_v4 usage;
+        memset(&usage, 0, sizeof usage);
+        if (proc_pid_rusage(pid, RUSAGE_INFO_V4, (rusage_info_t *)&usage) != 0) continue;
+        if (usage.ri_phys_footprint < 8ull * 1024ull * 1024ull) continue;
+        char path[PROC_PIDPATHINFO_MAXSIZE];
+        if (proc_pidpath(pid, path, sizeof path) <= 0) continue;
+        NSString *appPath = appBundlePath([NSString stringWithUTF8String:path]);
+        if (!appPath.length) continue;
+        uint64_t total = totals[appPath].unsignedLongLongValue + usage.ri_phys_footprint;
+        totals[appPath] = @(total);
+    }
+    free(pids);
+
+    NSArray<NSString *> *paths = [totals keysSortedByValueUsingComparator:^NSComparisonResult(NSNumber *a, NSNumber *b) {
+        return [b compare:a];
+    }];
+    NSMutableArray<AppMemoryReading *> *apps = [NSMutableArray array];
+    for (NSString *path in paths) {
+        if (apps.count == 3) break;
+        AppMemoryReading *app = [AppMemoryReading new];
+        app.name = appDisplayName(path);
+        app.bundlePath = path;
+        app.bytes = totals[path].unsignedLongLongValue;
+        if (app.name.length) [apps addObject:app];
+    }
+    return apps;
 }
 
 @implementation MachineStats (Sampling)
@@ -814,6 +1085,7 @@ static NSArray<NetworkReading *> *readNetworks(void) {
     stats.batteryHealth = health;
     stats.fans = readFans();
     stats.networks = readNetworks();
+    stats.topApps = readTopApps();
     stats.drives = cachedDrives(refreshDrives);
     return stats;
 }

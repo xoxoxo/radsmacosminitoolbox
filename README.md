@@ -45,11 +45,15 @@ brew install scrcpy android-platform-tools
 
 Recordings land on the Desktop as QuickTime movies. **Show Last Recording** selects the latest file in Finder.
 
-macOS asks for Screen Recording access the first time.
+**Screenshot Display** (⇧⌘0) captures the display under the pointer. The image lands on the Desktop as a PNG. **Show Last Screenshot** selects the latest file in Finder.
+
+macOS asks for Screen Recording access the first time. That permission covers both recording and screenshots.
 
 ## Keep Mac Awake
 
 **Keep Mac Awake** stops the Mac from going to sleep while it is on. Sleep and wake cycles can power-cycle an external NVMe drive, so keeping the Mac awake keeps the drive powered. The display can still turn off. It is off by default and is remembered between launches.
+
+The menu under **Keep Mac Awake** shows each external NVMe’s **unsafe unmounts**: power lost without a clean shutdown, such as a cable pull or sleep cutting power. The same count is the first line under that drive in the stats menu, in orange when it is above zero. It lives on the drive, so it includes events from before this app was running. **Power cycles** in the stats menu is every time the drive lost power.
 
 It holds a system-sleep power assertion, so the Mac will also stay awake on battery while the option is on. Turn it off to let the Mac sleep again.
 
