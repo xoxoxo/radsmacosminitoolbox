@@ -1939,7 +1939,6 @@ static NSDictionary *readingRow(NSString *title, BOOL strong, NSColor *color) {
     NSMenuItem *awake = [menu addItemWithTitle:@"Keep Mac Awake" action:@selector(toggleKeepAwake:) keyEquivalent:@""];
     awake.target = self;
     awake.state = [NSUserDefaults.standardUserDefaults boolForKey:kKeepAwakeKey] ? NSControlStateValueOn : NSControlStateValueOff;
-    [self addExternalUnmounts:menu];
 
     NSMenuItem *login = [menu addItemWithTitle:@"Open at Login" action:@selector(toggleLogin:) keyEquivalent:@""];
     login.target = self;
@@ -1950,21 +1949,6 @@ static NSDictionary *readingRow(NSString *title, BOOL strong, NSColor *color) {
     [menu addItem:[NSMenuItem separatorItem]];
     NSMenuItem *quit = [menu addItemWithTitle:[@"Quit " stringByAppendingString:kAppName] action:@selector(terminate:) keyEquivalent:@"q"];
     quit.target = NSApp;
-}
-
-- (void)addExternalUnmounts:(NSMenu *)menu {
-    MachineStats *stats = self.machine ?: [MachineStats snapshotRefreshingDrives:YES];
-    for (DriveReading *drive in stats.drives) {
-        if (!drive.external || (!drive.connection.length && drive.unsafeShutdowns < 0)) continue;
-        NSMutableString *title = [NSMutableString stringWithString:drive.name];
-        if (drive.connection.length) [title appendFormat:@"    %@", drive.connection];
-        if (drive.unsafeShutdowns >= 0) [title appendFormat:@"    %lld unsafe unmounts", drive.unsafeShutdowns];
-        NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title action:@selector(showReading:) keyEquivalent:@""];
-        item.target = self;
-        NSColor *color = drive.unsafeShutdowns > 0 ? NSColor.systemOrangeColor : nil;
-        [self styleReading:item title:title strong:YES color:color];
-        [menu addItem:item];
-    }
 }
 
 - (void)menuDidClose:(NSMenu *)menu {
